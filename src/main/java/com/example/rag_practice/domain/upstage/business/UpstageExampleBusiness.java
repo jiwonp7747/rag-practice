@@ -1,13 +1,17 @@
 package com.example.rag_practice.domain.upstage.business;
 
+import com.example.rag_practice.domain.image.entity.ImageEntity;
+import com.example.rag_practice.domain.image.service.ImageService;
 import com.example.rag_practice.domain.upstage.dto.UpstageParseResponse;
 import com.example.rag_practice.domain.upstage.service.UpstageDocumentService;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -15,19 +19,49 @@ import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+/**
+ * 문서 파싱 비즈니스 로직
+ * - Upstage Document Parser를 통한 문서 파싱
+ * - 이미지 추출 및 ImageService를 통한 저장
+ * - 마크다운 파일 생성 및 이미지 경로 교체
+ */
 @Component
 @Slf4j
 public class UpstageExampleBusiness {
 
     private final UpstageDocumentService documentService;
-    private final Path rootLocation = Paths.get("output-markdown");
-    private final Path imagesLocation = Paths.get("output-markdown/images");
+    private final ImageService imageService;
+    private final Path rootLocation;
 
-    public UpstageExampleBusiness(UpstageDocumentService documentService) throws IOException {
+    /**
+     * 프로덕션용 생성자 (Spring 의존성 주입)
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    public UpstageExampleBusiness(
+            UpstageDocumentService documentService,
+            ImageService imageService,
+            @Value("${document.output.path:output-markdown}") String outputPath) throws IOException {
         this.documentService = documentService;
+        this.imageService = imageService;
+        this.rootLocation = Paths.get(outputPath);
+
         // 초기화: 저장할 폴더가 없으면 생성
         Files.createDirectories(rootLocation);
-        Files.createDirectories(imagesLocation);
+        log.info("문서 출력 경로 초기화: {}", rootLocation.toAbsolutePath());
+    }
+
+    /**
+     * 테스트용 생성자 (Path 직접 주입)
+     */
+    public UpstageExampleBusiness(
+            UpstageDocumentService documentService,
+            ImageService imageService,
+            Path outputPath) throws IOException {
+        this.documentService = documentService;
+        this.imageService = imageService;
+        this.rootLocation = outputPath;
+
+        Files.createDirectories(rootLocation);
     }
 
     /**
@@ -35,6 +69,12 @@ public class UpstageExampleBusiness {
      */
     public record ParseResult(String filePath, String processedMarkdown) {}
 
+    /**
+     * 문서를 파싱하고 이미지를 저장한 후 마크다운 파일 생성
+     *
+     * @param file 파싱할 문서 파일
+     * @return 파싱 결과 (마크다운 파일 경로, 처리된 마크다운 내용)
+     */
     public ParseResult parseAndSaveWithImages(MultipartFile file) throws IOException {
         log.info("Business Layer: 문서 파싱 및 저장 시작: {}", file.getOriginalFilename());
 
@@ -45,13 +85,14 @@ public class UpstageExampleBusiness {
             throw new RuntimeException("파싱된 내용이 없습니다.");
         }
 
-        // 페이지별 elements 개수 확인
+        // 페이지별 elements 개수 로깅
         if (response.elements() != null) {
             Map<Integer, Long> elementsByPage = response.elements().stream()
                 .collect(java.util.stream.Collectors.groupingBy(
                     UpstageParseResponse.Element::page,
                     java.util.stream.Collectors.counting()
                 ));
+            log.debug("페이지별 element 수: {}", elementsByPage);
         }
 
         // 2. 마크다운 내용 추출
@@ -63,17 +104,18 @@ public class UpstageExampleBusiness {
             markdownContent = response.content().html();
         }
 
-        // 3. Elements의 이미지 저장 및 경로 매핑 수집
+        // 3. Elements의 이미지 저장 및 API URL 매핑 수집
         String timestamp = String.valueOf(System.currentTimeMillis());
         String baseFileName = file.getOriginalFilename() + "_" + timestamp;
-        Map<Integer, String> imagePathMap = new HashMap<>();
+        String sourceDocument = file.getOriginalFilename();
+        List<String> imageApiUrls = new ArrayList<>();
 
         if (response.elements() != null && !response.elements().isEmpty()) {
-            imagePathMap = saveElementImagesAndGetPaths(response, baseFileName);
+            imageApiUrls = saveElementImagesAndGetApiUrls(response, baseFileName, sourceDocument);
         }
 
-        // 4. 마크다운의 placeholder를 실제 이미지 경로로 교체
-        String processedMarkdown = replaceImagePlaceholders(markdownContent, imagePathMap);
+        // 4. 마크다운의 placeholder를 실제 API URL로 교체
+        String processedMarkdown = replaceImagePlaceholders(markdownContent, imageApiUrls);
 
         // 5. 마크다운 파일 저장
         String markdownFileName = baseFileName + ".md";
@@ -86,31 +128,53 @@ public class UpstageExampleBusiness {
     }
 
     /**
-     * Elements의 이미지를 저장하고 element id -> 이미지 경로 매핑을 반환
+     * Elements의 이미지를 ImageService를 통해 저장하고 API URL 목록을 반환
+     *
+     * @param response 파싱 응답
+     * @param baseFileName 기본 파일명 (타임스탬프 포함)
+     * @param sourceDocument 원본 문서명
+     * @return 이미지 API URL 목록 (순서대로)
      */
-    private Map<Integer, String> saveElementImagesAndGetPaths(UpstageParseResponse response, String baseFileName) throws IOException {
-        Map<Integer, String> imagePathMap = new HashMap<>();
+    private List<String> saveElementImagesAndGetApiUrls(
+            UpstageParseResponse response,
+            String baseFileName,
+            String sourceDocument) throws IOException {
+
+        List<String> apiUrls = new ArrayList<>();
         int imageCount = 0;
 
         for (UpstageParseResponse.Element element : response.elements()) {
-            // figure 또는 table 등 이미지가 포함된 element 처리
-            if (("figure".equals(element.category()))
-                && element.base64Encoding() != null && !element.base64Encoding().isEmpty()) {
+            // figure 카테고리이고 base64 이미지가 있는 경우 처리
+            if ("figure".equals(element.category())
+                && element.base64Encoding() != null
+                && !element.base64Encoding().isEmpty()) {
 
-                // 이미지 파일명 생성 (상대 경로)
+                // 이미지 파일명 생성
                 String imageName = String.format("%s_%d_%s.png", baseFileName, element.id(), element.category());
-                Path imagePath = imagesLocation.resolve(imageName);
 
-                // Base64 디코딩 및 파일 저장
-                saveBase64Image(element.base64Encoding(), imagePath);
-                imageCount++;
+                // Element content에서 description 추출
+                String description = extractDescription(element);
 
-                // 마크다운에서 사용할 상대 경로 저장
-                String relativeImagePath = "./images/" + imageName;
-                imagePathMap.put(element.id(), relativeImagePath);
+                // Base64 디코딩하여 InputStream 생성
+                byte[] imageBytes = decodeBase64Image(element.base64Encoding());
 
-                log.info("이미지 저장: {} (id: {}, category: {})",
-                    imageName, element.id(), element.category());
+                try (InputStream inputStream = new ByteArrayInputStream(imageBytes)) {
+                    // ImageService를 통해 저장
+                    ImageEntity savedImage = imageService.saveImage(
+                            inputStream,
+                            imageName,
+                            description,
+                            sourceDocument
+                    );
+
+                    // API URL 생성 및 추가
+                    String apiUrl = imageService.generateApiUrl(savedImage.getId());
+                    apiUrls.add(apiUrl);
+                    imageCount++;
+
+                    log.info("이미지 저장: {} -> {} (id: {}, category: {})",
+                            imageName, apiUrl, element.id(), element.category());
+                }
             }
         }
 
@@ -120,68 +184,87 @@ public class UpstageExampleBusiness {
             log.debug("저장할 이미지가 없습니다.");
         }
 
-        return imagePathMap;
+        return apiUrls;
     }
 
     /**
-     * 마크다운의 이미지 placeholder를 실제 이미지 경로로 교체
+     * Element의 content에서 이미지 설명(description) 추출
+     *
+     * @param element 파싱된 Element
+     * @return 이미지 설명 (없으면 빈 문자열)
      */
-    private String replaceImagePlaceholders(String markdown, Map<Integer, String> imagePathMap) {
-        if (imagePathMap.isEmpty()) {
+    private String extractDescription(UpstageParseResponse.Element element) {
+        if (element.content() == null) {
+            return "";
+        }
+
+        // markdown > text > html 순으로 description 추출 시도
+        String description = element.content().markdown();
+        if (description == null || description.isEmpty()) {
+            description = element.content().text();
+        }
+        if (description == null || description.isEmpty()) {
+            description = element.content().html();
+        }
+
+        return description != null ? description : "";
+    }
+
+    /**
+     * 마크다운의 이미지 placeholder를 API URL로 교체
+     *
+     * @param markdown 원본 마크다운
+     * @param apiUrls API URL 목록 (순서대로 교체)
+     * @return 교체된 마크다운
+     */
+    private String replaceImagePlaceholders(String markdown, List<String> apiUrls) {
+        if (apiUrls.isEmpty()) {
             return markdown;
         }
 
-        // HTML img 태그에서 id 추출하여 경로 교체
-        // 예: <img alt="" data-coord="..." id="13" /> 같은 형태를 찾아서 처리
         String result = markdown;
-
-        // 마크다운의 ![image](/image/placeholder) 형태를 찾아서 교체
-        // 하지만 id 정보가 없으므로, HTML을 파싱하거나 순서대로 교체해야 함
-
-        // 간단한 접근: /image/placeholder를 순차적으로 실제 경로로 교체
-        List<String> imagePaths = new ArrayList<>(imagePathMap.values());
-        log.info("경로 교체 values: {}", imagePaths);
         int[] index = {0};
 
+        // ![...](/image/placeholder) 패턴을 찾아서 순차적으로 API URL로 교체
         Pattern pattern = Pattern.compile("(!\\[.*?\\])\\(/image/placeholder\\)");
         Matcher matcher = pattern.matcher(result);
         StringBuffer sb = new StringBuffer();
 
-        while (matcher.find() && index[0] < imagePaths.size()) {
+        while (matcher.find() && index[0] < apiUrls.size()) {
             String altText = matcher.group(1);
-            String imagePath = imagePaths.get(index[0]);
-            matcher.appendReplacement(sb, altText + "(" + imagePath + ")");
+            String apiUrl = apiUrls.get(index[0]);
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(altText + "(" + apiUrl + ")"));
             index[0]++;
         }
         matcher.appendTail(sb);
 
         result = sb.toString();
 
-        log.info("마크다운 이미지 경로 교체 완료: {} 개의 placeholder를 실제 경로로 변경", index[0]);
+        log.info("마크다운 이미지 경로 교체 완료: {} 개의 placeholder를 API URL로 변경", index[0]);
         return result;
     }
 
-    private void saveBase64Image(String base64Data, Path imagePath) throws IOException {
+    /**
+     * Base64 인코딩된 이미지를 바이트 배열로 디코딩
+     *
+     * @param base64Data Base64 문자열 (data URL 형식 가능)
+     * @return 디코딩된 바이트 배열
+     * @throws IOException 디코딩 실패 시
+     */
+    private byte[] decodeBase64Image(String base64Data) throws IOException {
         try {
-            // Base64 디코딩 (data URL 형식이면 접두사 제거)
+            // data URL 형식이면 접두사 제거 (예: "data:image/png;base64,...")
             String base64Image = base64Data;
             if (base64Data.startsWith("data:")) {
-                // "data:image/png;base64," 형태의 접두사 제거
                 int commaIndex = base64Data.indexOf(",");
                 if (commaIndex != -1) {
                     base64Image = base64Data.substring(commaIndex + 1);
                 }
             }
 
-            // Base64 디코딩
-            byte[] imageBytes = Base64.getDecoder().decode(base64Image);
-
-            // 파일로 저장
-            Files.write(imagePath, imageBytes);
-            log.debug("이미지 파일 저장 완료: {}", imagePath.toAbsolutePath());
+            return Base64.getDecoder().decode(base64Image);
         } catch (IllegalArgumentException e) {
-            log.error("Base64 디코딩 실패: {}", imagePath.getFileName(), e);
-            throw new IOException("이미지 디코딩 실패", e);
+            throw new IOException("Base64 이미지 디코딩 실패", e);
         }
     }
 }
