@@ -1,0 +1,35 @@
+spring:
+  servlet:
+    multipart:
+      max-file-size: 10MB      # 단일 파일 최대 크기
+      max-request-size: 50MB   # 전체 요청 최대 크기
+  ai:
+    openai:
+      api-key: ${OPENAI_API_KEY}  # OpenAI API 키
+      chat:
+        options:
+          model: gpt-4o-mini
+      embedding:
+        options:
+          model: text-embedding-3-small
+    vectorstore:
+      pgvector:
+        table-name: documents
+        index-type: hnsw
+        distance-type: cosine_distance
+        dimensions: 1536
+
+  datasource:
+    url: jdbc:postgresql://localhost:30543/postgres
+    username: postgres
+    password: password
+
+# Upstage 전용 설정 추가
+upstage:
+  api-key: ${UPSTAGE_API_KEY}
+
+# 이미지 스토리지 설정
+image:
+  storage:
+    local:
+      path: output-markdown/images

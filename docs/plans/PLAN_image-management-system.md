@@ -1,0 +1,378 @@
+# Implementation Plan: 이미지 관리 시스템 및 토큰 초과 문제 해결
+
+**Status**: 🔄 In Progress
+**Started**: 2026-01-07
+**Last Updated**: 2026-01-07 (Phase 2 완료 ✅)
+
+---
+
+**CRITICAL INSTRUCTIONS**: After completing each phase:
+1. ✅ Check off completed task checkboxes
+2. 🧪 Run all quality gate validation commands
+3. ⚠️ Verify ALL quality gate items pass
+4. 📅 Update "Last Updated" date above
+5. 📝 Document learnings in Notes section
+6. ➡️ Only then proceed to next phase
+
+⛔ **DO NOT skip quality gates or proceed with failing checks**
+
+---
+
+## 📋 Overview
+
+### Feature Description
+PPTX 파일 파싱 시 이미지 설명이 임베딩 토큰 제한(8191)을 초과하는 문제 해결.
+이미지를 별도 테이블로 관리하고, Storage Service 추상화 및 이미지 API를 구현하여 확장성과 보안을 확보.
+
+### 문제 상황
+- Upstage Document Parser가 생성하는 `figure-description`이 수백 토큰으로 매우 김
+- `splitWithOverlap()` 버그로 단일 단락이 MAX_CHUNK_TOKENS 초과해도 분할되지 않음
+- 이미지 설명 제거 불가 (이미지 검색 기능 필요)
+- 이미지 설명 분할 불가 (의미 훼손)
+
+### Success Criteria
+- [ ] 이미지 테이블 생성 및 CRUD 기능 구현
+- [ ] Storage Service 추상화 (Local, S3 확장 가능)
+- [ ] 이미지 API 구현 (Security Layer 포함)
+- [ ] 기존 문서 파싱 흐름과 통합
+- [ ] 토큰 초과 없이 PPTX 파싱 성공
+- [ ] 통합/E2E 테스트 통과
+
+### User Impact
+- 긴 이미지 설명이 포함된 문서도 정상적으로 파싱/저장 가능
+- 이미지 기반 검색 기능 유지
+- 향후 S3 등 외부 스토리지 확장 용이
+- 이미지 접근 시 API 경유로 보안 강화
+
+---
+
+## 🏗️ Architecture Decisions
+
+| Decision | Rationale | Trade-offs |
+|----------|-----------|------------|
+| 이미지 별도 테이블 | document 테이블과 분리하여 관리 용이, 확장성 확보 | 조인 쿼리 필요, 복잡도 증가 |
+| Storage Service 추상화 | 로컬/S3 등 다양한 스토리지 지원, 인터페이스 기반 설계 | 인터페이스 설계 필요 |
+| API 경유 이미지 접근 | 인증/권한 검증 가능, 스토리지 독립성 | 직접 접근 대비 레이턴시 증가 |
+| Security Layer (Pass-through) | Spring Security 구조 준비, 실제 인증 없이 pass (추후 JWT 추가) | 초기에는 보안 없음 |
+| 이미지 설명 이중 저장 | document 청크에도 유지 + image 테이블에 별도 저장 | 저장 공간 증가, 동기화 이슈 |
+| 재처리 API 제공 | 기존 마크다운 파일들을 새 구조로 마이그레이션 지원 | 추가 API 구현 필요 |
+
+---
+
+## 📦 Dependencies
+
+### Required Before Starting
+- [x] PostgreSQL 데이터베이스 실행 중
+- [ ] 기존 테스트 모두 통과 확인 (환경변수 설정 필요)
+
+### External Dependencies
+- Spring Data JPA (기존)
+- Spring Security (이미지 API 인증용) - Phase 3에서 추가
+- H2 Database (테스트용) - 추가 완료
+
+---
+
+## 🧪 Test Strategy
+
+### Testing Approach
+**TDD Principle**: Write tests FIRST, then implement to make them pass
+
+### Test Pyramid for This Feature
+| Test Type | Coverage Target | Purpose |
+|-----------|-----------------|---------|
+| **Unit Tests** | ≥80% | Entity, Service, Repository 로직 |
+| **Integration Tests** | Critical paths | DB 연동, Storage 연동, API 흐름 |
+| **E2E Tests** | Key user flows | 문서 업로드 → 파싱 → 이미지 저장 → 검색 |
+
+### Test File Organization
+```
+src/test/java/com/example/rag_practice/
+├── domain/image/
+│   ├── entity/ImageEntityTest.java          ✅ 완료
+│   ├── repository/ImageRepositoryTest.java  ✅ 완료
+│   ├── service/ImageStorageServiceTest.java
+│   └── controller/ImageControllerTest.java
+├── integration/
+│   └── ImageIngestionIntegrationTest.java
+└── e2e/
+    └── DocumentParsingE2ETest.java
+```
+
+---
+
+## 🚀 Implementation Phases
+
+### Phase 1: 이미지 Entity/Repository 기반 구축
+**Goal**: 이미지 테이블 생성 및 기본 CRUD 기능 구현
+**Status**: ✅ Completed (100%)
+
+#### Tasks
+
+**🔴 RED: Write Failing Tests First**
+- [x] **Test 1.1**: ImageEntity 단위 테스트
+  - File: `src/test/java/.../domain/image/entity/ImageEntityTest.java`
+  - 테스트 케이스: Entity 생성, 필드 검증, StorageType enum
+
+- [x] **Test 1.2**: ImageRepository 테스트
+  - File: `src/test/java/.../domain/image/repository/ImageRepositoryTest.java`
+  - 테스트 케이스: CRUD, 문서명 조회, 스토리지 타입 조회
+
+**🟢 GREEN: Implement to Make Tests Pass**
+- [x] **Task 1.3**: ImageEntity 구현
+  - File: `src/main/java/.../domain/image/entity/ImageEntity.java`
+  - 필드: id, imagePath, description, storageType, sourceDocument, originalFileName, createdAt
+
+- [x] **Task 1.4**: StorageType enum 구현
+  - File: `src/main/java/.../domain/image/enums/StorageType.java`
+  - 값: LOCAL, S3, AZURE_BLOB
+
+- [x] **Task 1.5**: ImageRepository 구현
+  - File: `src/main/java/.../domain/image/repository/ImageRepository.java`
+  - 메서드: findBySourceDocument, findByStorageType
+
+**🔵 REFACTOR: Clean Up Code**
+- [x] **Task 1.6**: 코드 품질 개선
+  - Lombok 적용 ✅
+  - 기본 필드 검증 (JPA @Column 어노테이션) ✅
+
+#### Quality Gate ✋
+
+**Build & Tests**:
+- [x] `./gradlew.bat compileJava` 성공
+- [x] `./gradlew.bat test --tests "*ImageEntity*"` 통과
+- [x] `./gradlew.bat test --tests "*ImageRepository*"` 통과
+
+**구현 완료 파일**:
+- `src/main/java/.../domain/image/entity/ImageEntity.java`
+- `src/main/java/.../domain/image/enums/StorageType.java`
+- `src/main/java/.../domain/image/repository/ImageRepository.java`
+- `src/test/resources/application-test.yaml`
+- `build.gradle` (H2 의존성 추가)
+
+---
+
+### Phase 2: Storage Service 추상화
+**Goal**: 로컬/외부 스토리지 지원 서비스 계층 구현
+**Status**: ✅ Completed (100%)
+
+#### Tasks
+
+**🔴 RED: Write Failing Tests First**
+- [x] **Test 2.1**: ImageStorageService 인터페이스 테스트
+  - File: `src/test/java/.../domain/image/service/ImageStorageServiceTest.java`
+  - 테스트 케이스: 저장, 조회, 삭제, exists
+
+- [x] **Test 2.2**: LocalImageStorageService 테스트
+  - File: `src/test/java/.../domain/image/service/LocalImageStorageServiceTest.java`
+  - 테스트 케이스: 로컬 파일 시스템 저장/조회, 에러 처리, 경로 탐색 공격 방지
+
+**🟢 GREEN: Implement to Make Tests Pass**
+- [x] **Task 2.3**: ImageStorageService 인터페이스
+  - File: `src/main/java/.../domain/image/service/ImageStorageService.java`
+  - 메서드: store, load, delete, exists, getStorageType
+
+- [x] **Task 2.4**: LocalImageStorageService 구현
+  - File: `src/main/java/.../domain/image/service/LocalImageStorageService.java`
+  - 기존 `output-markdown/images/` 경로 활용
+  - 경로 탐색 공격 방지 로직 포함
+
+- [x] **Task 2.5**: ImageService 비즈니스 로직
+  - File: `src/main/java/.../domain/image/service/ImageService.java`
+  - 기능: 이미지 저장 (Storage + DB), 조회, 삭제, API URL 생성
+
+**🔵 REFACTOR**
+- [x] **Task 2.6**: 설정 외부화 (application.yaml)
+  - `image.storage.local.path` 설정 추가
+
+#### Quality Gate ✋
+
+**Build & Tests**:
+- [x] `./gradlew.bat compileJava` 성공
+- [x] `./gradlew.bat test --tests "*StorageService*"` 통과
+- [x] `./gradlew.bat test --tests "*ImageService*"` 통과
+
+**구현 완료 파일**:
+- `src/main/java/.../domain/image/service/ImageStorageService.java` (인터페이스)
+- `src/main/java/.../domain/image/service/LocalImageStorageService.java`
+- `src/main/java/.../domain/image/service/ImageService.java`
+- `src/main/java/.../domain/image/exception/ImageStorageException.java`
+- `src/main/java/.../domain/image/exception/ImageNotFoundException.java`
+- `src/test/java/.../domain/image/service/ImageStorageServiceTest.java`
+- `src/test/java/.../domain/image/service/LocalImageStorageServiceTest.java`
+- `src/test/java/.../domain/image/service/ImageServiceTest.java`
+- `src/test/java/.../domain/image/service/InMemoryImageStorageService.java` (테스트용)
+
+---
+
+### Phase 3: 이미지 API 구현
+**Goal**: 인증을 거쳐 이미지를 반환하는 REST API 구현
+**Status**: ⏳ Pending
+
+#### Tasks
+
+**🔴 RED: Write Failing Tests First**
+- [ ] **Test 3.1**: ImageController 단위 테스트
+- [ ] **Test 3.2**: 이미지 API 통합 테스트
+
+**🟢 GREEN: Implement to Make Tests Pass**
+- [ ] **Task 3.3**: ImageController 구현
+  - 엔드포인트: `GET /api/images/{id}`, `GET /api/images/document/{documentName}`
+- [ ] **Task 3.4**: 이미지 응답 DTO
+- [ ] **Task 3.5**: Security Layer 설정 (Pass-through)
+  - Spring Security 의존성 추가
+  - 모든 요청 permitAll (추후 JWT 추가 대비)
+- [ ] **Task 3.6**: 재처리 API 구현
+  - `POST /api/images/reprocess/{documentName}`
+  - `POST /api/images/reprocess-all`
+
+**🔵 REFACTOR**
+- [ ] **Task 3.7**: 예외 처리 통일 (ImageNotFoundException)
+
+#### Quality Gate
+- [ ] `./gradlew.bat test --tests "*ImageController*"` 통과
+- [ ] 수동 테스트: curl로 이미지 조회 확인
+
+---
+
+### Phase 4: 비즈니스 로직 통합
+**Goal**: UpstageExampleBusiness에 이미지 테이블 저장 로직 통합
+**Status**: ⏳ Pending
+
+#### Tasks
+
+**🔴 RED**
+- [ ] **Test 4.1**: UpstageExampleBusiness 이미지 저장 테스트
+- [ ] **Test 4.2**: 통합 테스트
+
+**🟢 GREEN**
+- [ ] **Task 4.3**: UpstageExampleBusiness 수정
+  - ImageService 의존성 주입
+  - API URL 경로 반환 (`/api/images/{id}`)
+- [ ] **Task 4.4**: 이미지 description 추출 로직
+- [ ] **Task 4.5**: 마크다운 경로 교체 로직 수정
+
+**🔵 REFACTOR**
+- [ ] **Task 4.6**: 기존 로컬 저장 로직 정리
+
+#### Quality Gate
+- [ ] 기존 모든 테스트 통과
+- [ ] PPTX 업로드 → 이미지 테이블 저장 확인
+
+---
+
+### Phase 5: 청킹 로직 개선 및 E2E 테스트
+**Goal**: 토큰 초과 문제 해결 및 전체 흐름 검증
+**Status**: ⏳ Pending
+
+#### Tasks
+
+**🔴 RED**
+- [ ] **Test 5.1**: 대용량 이미지 설명 청킹 테스트
+- [ ] **Test 5.2**: E2E 테스트
+
+**🟢 GREEN**
+- [ ] **Task 5.3**: splitWithOverlap 버그 수정
+- [ ] **Task 5.4**: 이미지 설명 청크 분리
+- [ ] **Task 5.5**: E2E 테스트 구현
+
+**🔵 REFACTOR**
+- [ ] **Task 5.6**: 청킹 로직 정리
+
+#### Quality Gate
+- [ ] `./gradlew.bat test` 전체 통과
+- [ ] 문제 PPTX 파일 업로드 성공, 토큰 초과 없음
+
+---
+
+## ⚠️ Risk Assessment
+
+| Risk | Probability | Impact | Mitigation Strategy |
+|------|-------------|--------|---------------------|
+| 기존 데이터 마이그레이션 | Medium | Medium | 새 테이블만 추가, 기존 데이터 영향 없음 |
+| 이미지 경로 변경 호환성 | Medium | High | 기존 마크다운 파일 재처리 API 제공 |
+| 스토리지 서비스 확장 복잡도 | Low | Medium | 인터페이스 설계로 확장성 확보 |
+| 대용량 이미지 처리 성능 | Medium | Medium | 스트리밍 응답, 캐싱 고려 |
+
+---
+
+## 🔄 Rollback Strategy
+
+### If Phase 1-2 Fails
+- 새 테이블/서비스만 삭제
+- 기존 코드 영향 없음
+
+### If Phase 4 Fails
+- UpstageExampleBusiness 변경 사항 롤백
+- 기존 로컬 저장 방식으로 복원
+
+### If Phase 5 Fails
+- 청킹 로직 변경 사항 롤백
+- Phase 4까지는 유지 가능
+
+---
+
+## 📁 Critical Files to Modify
+
+### 신규 생성
+- `src/main/java/.../domain/image/entity/ImageEntity.java` ✅
+- `src/main/java/.../domain/image/enums/StorageType.java` ✅
+- `src/main/java/.../domain/image/repository/ImageRepository.java` ✅
+- `src/main/java/.../domain/image/service/ImageStorageService.java` ✅ (인터페이스)
+- `src/main/java/.../domain/image/service/LocalImageStorageService.java` ✅
+- `src/main/java/.../domain/image/service/ImageService.java` ✅
+- `src/main/java/.../domain/image/exception/ImageStorageException.java` ✅
+- `src/main/java/.../domain/image/exception/ImageNotFoundException.java` ✅
+- `src/main/java/.../domain/image/controller/ImageController.java`
+- `src/main/java/.../domain/image/dto/ImageResponse.java`
+- `src/main/java/.../config/SecurityConfig.java` (Pass-through)
+
+### 수정
+- `src/main/java/.../domain/upstage/business/UpstageExampleBusiness.java`
+- `src/main/java/.../domain/upstage/service/SemanticChunkingService.java`
+- `src/main/resources/application.yaml` (스토리지 설정 추가)
+- `build.gradle` (Spring Security 의존성 추가)
+
+### 테스트 신규 생성
+- `src/test/java/.../domain/image/entity/ImageEntityTest.java` ✅
+- `src/test/java/.../domain/image/repository/ImageRepositoryTest.java` ✅
+- `src/test/java/.../domain/image/service/ImageStorageServiceTest.java` ✅
+- `src/test/java/.../domain/image/service/LocalImageStorageServiceTest.java` ✅
+- `src/test/java/.../domain/image/service/ImageServiceTest.java` ✅
+- `src/test/java/.../domain/image/service/InMemoryImageStorageService.java` ✅ (테스트용)
+- `src/test/java/.../domain/image/controller/ImageControllerTest.java`
+- `src/test/java/.../integration/DocumentIngestionIntegrationTest.java`
+- `src/test/java/.../e2e/DocumentParsingE2ETest.java`
+
+---
+
+## 📊 Progress Tracking
+
+### Completion Status
+- **Phase 1**: ✅ 100% (완료)
+- **Phase 2**: ✅ 100% (완료)
+- **Phase 3**: ⏳ 0%
+- **Phase 4**: ⏳ 0%
+- **Phase 5**: ⏳ 0%
+
+**Overall Progress**: ~40% complete
+
+---
+
+## 📝 Notes & Learnings
+
+### Implementation Notes
+- Phase 1: H2 의존성 추가 및 application-test.yaml 설정으로 @DataJpaTest 환경 구축
+- 기존 통합 테스트(SearchIntegrationTest 등)는 환경변수(API 키) 미설정으로 실패 - load_env.ps1 실행 필요
+- 2026-01-07: Phase 1 Quality Gate 통과 - 99개 테스트 전체 통과 ✅
+- 2026-01-07: Phase 2 완료 ✅
+  - ImageStorageService 인터페이스 설계 (store, load, delete, exists, getStorageType)
+  - LocalImageStorageService 구현 (경로 탐색 공격 방지 포함)
+  - ImageService 비즈니스 로직 구현 (저장, 조회, 삭제, API URL 생성)
+  - 예외 클래스 추가 (ImageStorageException, ImageNotFoundException)
+  - @TempDir 사용 시 InputStream 닫기 주의 (Windows 파일 잠금 이슈)
+
+---
+
+**Plan Status**: 🔄 In Progress
+**Next Action**: Phase 3 (이미지 API 구현) 시작
+**Blocked By**: None
