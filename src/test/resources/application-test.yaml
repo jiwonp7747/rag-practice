@@ -5,6 +5,10 @@ spring:
     username: sa
     password:
 
+  sql:
+    init:
+      mode: never  # schema.sql은 PostgreSQL 전용이므로 테스트에서 비활성화
+
   jpa:
     hibernate:
       ddl-auto: create-drop

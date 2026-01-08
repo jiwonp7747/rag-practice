@@ -1,4 +1,13 @@
 spring:
+  sql:
+    init:
+      mode: always  # 애플리케이션 시작 시 schema.sql 실행
+  jpa:
+    hibernate:
+      ddl-auto: none  # JPA 자동 스키마 생성 비활성화 (schema.sql 사용)
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
   servlet:
     multipart:
       max-file-size: 10MB      # 단일 파일 최대 크기
